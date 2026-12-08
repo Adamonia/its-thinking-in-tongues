@@ -1,0 +1,14 @@
+datasets
+pandas
+pyyaml
+requests
+anthropic
+openai
+google-genai
+lingua-language-detector
+statsmodels
+scipy
+numpy
+transformers
+sentencepiece
+protobuf
