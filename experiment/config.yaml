@@ -1,0 +1,97 @@
+# Main configuration. Fill every FILL_ME before the run.
+seed: 42
+items_file: data/items.jsonl
+results_dir: results
+max_output_tokens: 16000      # Hard cap for reasoning + answer. Truncated calls are flagged.
+repeat_share: 0.10            # Share of items that get 2 extra runs (run-to-run variance).
+
+# Language conditions. Key = condition id, value = Global-MMLU code and English name.
+languages:
+  en:    {code: en, name: English,    source: original}
+  pl:    {code: pl, name: Polish,     source: mt_only}
+  pl_pe: {code: pl, name: Polish,     source: llm_assisted_post_edit}
+  ru:    {code: ru, name: Russian,    source: community_post_edit}
+  es:    {code: es, name: Spanish,    source: professional_post_edit}
+  hi:    {code: hi, name: Hindi,      source: professional_post_edit}
+  zh:    {code: zh, name: Chinese,    source: human_mmmlu}
+  ar:    {code: ar, name: Arabic,     source: professional_post_edit}
+  sw:    {code: sw, name: Swahili,    source: human_mmmlu}
+  yo:    {code: yo, name: Yoruba,     source: human_mmmlu}
+  id:    {code: id, name: Indonesian, source: human_mmmlu}
+  te:    {code: te, name: Telugu,     source: community_post_edit}
+  tr:    {code: tr, name: Turkish,    source: community_post_edit}
+  ja:    {code: ja, name: Japanese,   source: human_mmmlu}
+  ko:    {code: ko, name: Korean,     source: human_mmmlu}
+  vi:    {code: vi, name: Vietnamese, source: community_post_edit}
+
+# Reasoning-language conditions.
+reasoning_conditions: [free, en, native]
+
+# Models. Only enabled models run.
+# Main metric is tokens per correct answer (price-free). If you set ref_price_in/out
+# (USD per 1M tokens, e.g. a public hosted price for the same model), cost in USD is added.
+# think: true for most models; gpt-oss needs a level: low / medium / high.
+# hf_tokenizer: used by count_input_tokens.py for exact input counts (Ollama can reuse
+# cached prompt tokens, so prompt_eval_count can be too small).
+models:
+  - name: qwen4
+    provider: ollama
+    enabled: true                 # Released 2026-12-04. MoE, 35B total / 3B active. Q4_K_M is about 37 GB:
+                                  # RTX 4090 (24 GB) holds about 2/3; the rest (about 13 GB) runs from RAM.
+    model_id: qwen4:35b-a3b
+    hf_tokenizer: Qwen/Qwen4-35B-A3B
+    hf_tokenizer_subfolder: tokenizer-compat   # Standard tokenizer, no remote code.
+    think: true
+    url: http://localhost:11434
+    workers: 2
+    ref_price_in: 0.04            # OpenRouter list price, USD per 1M tokens (checked 2026-12-06).
+    ref_price_out: 0.30
+  - name: qwen36
+    provider: ollama
+    enabled: false                # Smaller fallback (about 24 GB) if qwen4 is too slow on your machine.
+    model_id: qwen3.6:35b
+    hf_tokenizer: Qwen/Qwen3.6-35B-A3B
+    think: true
+    url: http://localhost:11434
+    workers: 4
+    ref_price_in: null
+    ref_price_out: null
+  - name: nemotron
+    provider: ollama
+    enabled: true                 # NVIDIA Nemotron 3 Nano: hybrid Mamba-2 + Transformer MoE, 30B total / 3.5B active.
+                                  # 18-24 GB: fits the RTX 4090. Mostly English-centric training: expect weaker sw/yo/te.
+    model_id: nemotron-3-nano:30b
+    hf_tokenizer: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+    think: true
+    url: http://localhost:11434
+    workers: 4
+    ref_price_in: null
+    ref_price_out: null
+  - name: phi4r
+    provider: ollama
+    enabled: true
+    model_id: phi4-reasoning:14b
+    hf_tokenizer: microsoft/Phi-4-reasoning
+    think: true
+    url: http://localhost:11434
+    workers: 4
+    ref_price_in: null
+    ref_price_out: null
+  - name: gptoss
+    provider: ollama
+    enabled: true                 # About 14 GB. Set false if your GPU has less than 16 GB VRAM.
+    model_id: gpt-oss:20b
+    hf_tokenizer: openai/gpt-oss-20b
+    think: medium
+    url: http://localhost:11434
+    workers: 4
+    ref_price_in: null
+    ref_price_out: null
+  - name: gemini
+    provider: google              # Free tier from Google AI Studio. Daily limits apply.
+    enabled: false                # Set true after you set GEMINI_API_KEY.
+    model_id: FILL_ME             # A Flash model that is in the free tier.
+    effort: medium                # Do not use low: thoughts_token_count can be missing.
+    workers: 2
+    ref_price_in: null
+    ref_price_out: null
