@@ -6,6 +6,11 @@ T3  Logistic GEE for accuracy, clustered by item (H3, H4).
 T4  Tokens (main), GPU seconds and USD (if prices set) per correct answer vs English,
     paired bootstrap over items (H3).
 T5  Run-to-run variance from repeated items.
+T7  Output-cap sensitivity: share of truncated calls; tokens per correct answer with truncated calls removed.
+T8  Polish MT vs post-edited Polish, directly: paired accuracy (McNemar) and tokens per correct answer (bootstrap).
+T9  Encoding-adjusted reasoning: reasoning tokens divided by the language's encoding factor when the trace is in
+    the input language. Separates "more tokens per thought" from "more thinking".
+T10 Reasoning-trace language: share of English traces and instruction compliance.
 T6  Inference time per model and language: median and IQR of wall-clock latency, Ollama total,
     eval and prompt-eval seconds, generation speed; time per correct answer vs English (bootstrap, as T4).
 All p-values within a table get Holm correction (column p_holm).
@@ -164,6 +169,96 @@ def t6_inference_time(df):
     out["n_calls"] = g.size()
     return out.reset_index()
 
+def t7_cap_sensitivity(df, seed):
+    trunc = df.groupby(["model", "lang_cond"])["truncated"].mean().rename("share_truncated").reset_index()
+    kept = t4_cost_per_correct(df[~df["truncated"].astype(bool)], seed, "total_tokens")
+    kept = kept[["model", "condition", "lang_cond", "ratio_vs_en", "ci_low", "ci_high", "p", "p_holm"]]
+    kept.columns = ["model", "condition", "lang_cond"] + [c + "_no_trunc" for c in kept.columns[3:]]
+    return kept.merge(trunc, on=["model", "lang_cond"], how="left")
+
+
+def t8_polish_mt_vs_pe(df, seed):
+    from statsmodels.stats.contingency_tables import mcnemar
+    rng = np.random.default_rng(seed)
+    rows = []
+    for (model, cond), g in df.groupby(["model", "condition"]):
+        mt = g[g["lang_cond"] == "pl"].set_index("item_id")
+        pe = g[g["lang_cond"] == "pl_pe"].set_index("item_id")
+        ids = mt.index.intersection(pe.index)
+        if len(ids) < 5:
+            continue
+        a, b = mt.loc[ids, "correct"].to_numpy(), pe.loc[ids, "correct"].to_numpy()
+        table = [[((a == 1) & (b == 1)).sum(), ((a == 1) & (b == 0)).sum()],
+                 [((a == 0) & (b == 1)).sum(), ((a == 0) & (b == 0)).sum()]]
+        p_acc = mcnemar(table, exact=True).pvalue
+        cm, cp = mt.loc[ids, "total_tokens"].to_numpy(), pe.loc[ids, "total_tokens"].to_numpy()
+        idx = rng.integers(0, len(ids), size=(B, len(ids)))
+        ratio = cost_per_correct(cp[idx], b[idx]) / cost_per_correct(cm[idx], a[idx])
+        rows.append({"model": model, "condition": cond, "n_items": len(ids),
+                     "acc_mt": a.mean(), "acc_pe": b.mean(), "p_acc_mcnemar": p_acc,
+                     "tpc_ratio_pe_vs_mt": cost_per_correct(cp, b) / cost_per_correct(cm, a),
+                     "ci_low": np.percentile(ratio, 2.5), "ci_high": np.percentile(ratio, 97.5),
+                     "p_tpc": min(1.0, 2 * min((ratio <= 1).mean(), (ratio >= 1).mean()))})
+    t = pd.DataFrame(rows)
+    if not t.empty:
+        t["p_acc_holm"] = holm(t["p_acc_mcnemar"])
+        t["p_tpc_holm"] = holm(t["p_tpc"])
+    return t
+
+
+def t9_encoding_adjusted(df, cfg):
+    name2code = {v["name"]: k for k, v in cfg["languages"].items() if k != "pl_pe"}
+    rows = []
+    for model, g in df.groupby("model"):
+        free = g[g["condition"] == "free"]
+        en_in = free[free["lang_cond"] == "en"].set_index("item_id")["input_tokens"]
+        enc = {}
+        for lang, gl in free.groupby("lang_cond"):
+            x = gl.set_index("item_id")["input_tokens"]
+            ids = x.index.intersection(en_in.index)
+            enc[lang] = float(np.median(x[ids] / en_in[ids])) if len(ids) else np.nan
+        g = g.copy()
+        def factor(row):
+            tl = row["trace_lang"]
+            if tl == "English":
+                return 1.0
+            code = name2code.get(tl)
+            if code is None:
+                return np.nan
+            return enc.get("pl" if row["lang_cond"] == "pl_pe" and code == "pl" else code, np.nan)
+        g["enc"] = g.apply(factor, axis=1)
+        g["adj_reasoning"] = g["reasoning_tokens"] / g["enc"]
+        for (cond, lang), gl in g.groupby(["condition", "lang_cond"]):
+            if lang == "en":
+                continue
+            en = g[(g["condition"] == ("en" if cond == "native" else cond)) & (g["lang_cond"] == "en")].set_index("item_id")
+            x = gl.set_index("item_id")
+            ids = x.index.intersection(en.index)
+            raw = np.log1p(x.loc[ids, "reasoning_tokens"]) - np.log1p(en.loc[ids, "reasoning_tokens"])
+            adj = (np.log1p(x.loc[ids, "adj_reasoning"]) - np.log1p(en.loc[ids, "adj_reasoning"])).dropna()
+            rows.append({"model": model, "condition": cond, "lang_cond": lang, "encoding_factor": enc.get(lang),
+                         "share_trace_native": float((x["enc"] != 1.0).mean()),
+                         "raw_ratio": float(np.exp(raw.mean())),
+                         "p_raw": wilcoxon(raw).pvalue if len(raw) > 10 and raw.abs().sum() > 0 else np.nan,
+                         "adjusted_ratio": float(np.exp(adj.mean())) if len(adj) else np.nan,
+                         "p_adj": wilcoxon(adj).pvalue if len(adj) > 10 and adj.abs().sum() > 0 else np.nan})
+    t = pd.DataFrame(rows)
+    if not t.empty:
+        t["p_raw_holm"] = holm(t["p_raw"])
+        t["p_adj_holm"] = holm(t["p_adj"])
+    return t
+
+
+def t10_trace_language(df):
+    d = df[df["lang_cond"] != "en"].copy()
+    d["trace_en"] = (d["trace_lang"] == "English").astype(float)
+    d.loc[d["trace_lang"].isna(), "trace_en"] = np.nan
+    out = d.groupby(["model", "condition", "lang_cond"]).agg(
+        share_trace_english=("trace_en", "mean"), instruction_followed=("trace_follows", "mean"),
+        n=("trace_en", "size")).reset_index()
+    return out
+
+
 def main():
     cfg = load_config()
     rdir = ROOT / cfg["results_dir"]
@@ -181,6 +276,10 @@ def main():
             "T4c_usd_per_correct": lambda: t4_cost_per_correct(df, cfg["seed"], "cost_usd"),
             "T5_repeat_variance": lambda: t5_repeat_variance(all_df),
             "T6_inference_time": lambda: t6_inference_time(df),
+            "T7_cap_sensitivity": lambda: t7_cap_sensitivity(df, cfg["seed"]),
+            "T8_polish_mt_vs_pe": lambda: t8_polish_mt_vs_pe(df, cfg["seed"]),
+            "T9_encoding_adjusted": lambda: t9_encoding_adjusted(df, cfg),
+            "T10_trace_language": lambda: t10_trace_language(df),
             "T6b_latency_per_correct": lambda: t4_cost_per_correct(df, cfg["seed"], "latency_s")}
     tables = {}
     for name, fn in jobs.items():  # One failed table (e.g. too few items to fit) does not stop the others.
