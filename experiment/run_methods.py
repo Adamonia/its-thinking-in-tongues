@@ -1,0 +1,273 @@
+"""Extra experiment: methods that force or help the reasoning language, on a small sample.
+
+Sample: the same nested balanced subset (default 20 items: 10 CS, 10 CA) and 6 languages with
+different scripts: pl, ru, hi, ar, ja, sw. Baselines (free, en, native instruction) come from the
+main run, so they are not run again.
+
+Methods
+  prefix        Thinking prefill in the input language ("By request, I will start thinking in X"),
+                after the think tag (Qi et al., 2025). Base instruction without a language request.
+  prefix_instr  Same prefill + the instruction "Do all of your thinking in X".
+  reject        Instruction only, then rejection sampling: up to 3 attempts until the trace is in X.
+                All attempts are counted in the cost.
+  gloss         Thinking prefill with the official English version of the question (cost method).
+  selftr        Two calls: the model translates the question to English (no thinking), then answers it.
+                Both calls are counted in the cost (cost method).
+
+
+Constrained decoding and activation steering are not possible through Ollama (no logit or activation
+access), so they are not in this experiment.
+
+Results: results/methods_<model>.jsonl. Can stop and resume like run.py.
+
+  python run_methods.py --validate --models qwen4
+  python run_methods.py --models qwen4
+"""
+import argparse
+import json
+import random
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
+
+from common import ROOT, append_jsonl, load_config, read_jsonl, repair_jsonl, system_prompt, user_prompt
+from run import balanced_subset
+
+LANGS = ["pl", "ru", "hi", "ar", "ja", "sw"]
+METHODS = ["prefix", "prefix_instr", "reject", "gloss", "selftr"]
+RAW_METHODS = {"prefix", "prefix_instr", "gloss"}
+
+# Prefix texts. ru, ja, sw: as in the prompt-hacking tables of Qi et al. (2025) and follow-up work.
+PREFIX = {
+    "pl": "Na prośbę użytkownika zacznę myśleć po polsku.",
+    "ru": "По запросу я начну думать на русском.",
+    "hi": "अनुरोध के अनुसार, मैं हिंदी में सोचना शुरू करूँगा।",
+    "ar": "بناءً على الطلب، سأبدأ التفكير باللغة العربية.",
+    "ja": "要求があれば、日本語で考え始めます。",
+    "sw": "Kwa ombi, nitaanza kufikiria kwa Kiswahili.",
+}
+TRANSLATE_SYSTEM = ("Translate the following multiple-choice question and its options into English. "
+                    "Keep the labels A, B, C and D. Output only the translation.")
+
+_tok_cache = {}
+
+
+def load_tokenizer(hf_id, subfolder=None):
+    """Load a tokenizer with its chat template. No remote code is run."""
+    key = (hf_id, subfolder)
+    if key not in _tok_cache:
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+        kw = {"subfolder": subfolder} if subfolder else {}
+        try:
+            _tok_cache[key] = AutoTokenizer.from_pretrained(hf_id, **kw)
+        except Exception:
+            _tok_cache[key] = PreTrainedTokenizerFast.from_pretrained(hf_id, **kw)
+    return _tok_cache[key]
+
+
+def raw_prompt(m, system, user, prefill):
+    """The model's own chat template + the start of the thinking, written by us."""
+    tok = load_tokenizer(m["hf_tokenizer"], m.get("hf_tokenizer_subfolder"))
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    kw = {"reasoning_effort": m["think"]} if isinstance(m.get("think"), str) else {"enable_thinking": True}
+    s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **kw)
+    mid = m["model_id"]
+    if "gpt-oss" in mid:
+        s += "<|channel|>analysis<|message|>" + prefill
+    elif "phi4" in mid:
+        s += "<think>" + prefill
+    else:
+        if not s.rstrip().endswith("<think>"):
+            s += "<think>\n"
+        s += prefill
+    n_in = len(tok(s, add_special_tokens=False)["input_ids"])
+    return s, n_in
+
+
+def ollama_raw(m, prompt, max_tokens, seed=42):
+    body = {"model": m["model_id"], "prompt": prompt, "raw": True, "stream": False,
+            "options": {"temperature": 0.6, "seed": seed, "num_predict": max_tokens, "num_ctx": 20480}}
+    t0 = time.time()
+    r = requests.post(f"{m['url']}/api/generate", json=body, timeout=3600)
+    r.raise_for_status()
+    j = r.json()
+    return j, time.time() - t0
+
+
+def ollama_chat(m, system, user, max_tokens, think, seed=42):
+    body = {"model": m["model_id"], "stream": False, "think": think,
+            "options": {"temperature": 0.6, "seed": seed, "num_predict": max_tokens, "num_ctx": 20480},
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+    t0 = time.time()
+    r = requests.post(f"{m['url']}/api/chat", json=body, timeout=3600)
+    r.raise_for_status()
+    j = r.json()
+    return j, time.time() - t0
+
+
+def detector():
+    from lingua import Language, LanguageDetectorBuilder
+    langs = [Language.ENGLISH, Language.POLISH, Language.RUSSIAN, Language.HINDI,
+             Language.ARABIC, Language.JAPANESE, Language.SWAHILI]
+    return LanguageDetectorBuilder.from_languages(*langs).build()
+
+
+DET = None
+
+
+def trace_lang(text):
+    global DET
+    if not text or len(text) < 40:
+        return None
+    if DET is None:
+        DET = detector()
+    lang = DET.detect_language_of(text[:4000])
+    return lang.name.title() if lang else None
+
+
+def timing(j, wall):
+    return {"latency_s": round(wall, 3),
+            "eval_s": round(j.get("eval_duration", 0) / 1e9, 3),
+            "prompt_eval_s": round(j.get("prompt_eval_duration", 0) / 1e9, 3),
+            "gpu_s": round((j.get("eval_duration", 0) + j.get("prompt_eval_duration", 0)) / 1e9, 3)}
+
+
+def run_one(cfg, m, method, it, en_it):
+    names = {k: v["name"] for k, v in cfg["languages"].items()}
+    lang = it["lang_cond"]
+    target = names[lang]
+    maxt = cfg["max_output_tokens"]
+    user = user_prompt(it)
+    rec = {"model": m["name"], "method": method, "lang_cond": lang, "item_id": it["item_id"],
+           "key": f"{m['name']}|{method}|{lang}|{it['item_id']}", "target_lang": target}
+
+    if method in RAW_METHODS:
+        if method == "prefix":
+            system, prefill = system_prompt("free", target), PREFIX[lang]
+        elif method == "prefix_instr":
+            system, prefill = system_prompt("native", target), PREFIX[lang]
+        else:  # gloss
+            system = system_prompt("free", target)
+            prefill = "The question in English is:\n" + user_prompt(en_it) + "\n\nNow I will answer it.\n"
+        prompt, n_in = raw_prompt(m, system, user, prefill)
+        j, wall = ollama_raw(m, prompt, maxt)
+        text = j.get("response", "")
+        rec.update({"input_tokens": n_in, "output_tokens": j.get("eval_count"),
+                    "reasoning_tokens": j.get("eval_count"), "answer_text": text[-300:],
+                    "trace_text": text, "attempts": 1, **timing(j, wall),
+                    "stop_reason": j.get("done_reason")})
+
+    elif method == "reject":
+        tot = {"input_tokens": 0, "output_tokens": 0, "latency_s": 0.0, "eval_s": 0.0, "prompt_eval_s": 0.0, "gpu_s": 0.0}
+        for k in range(3):
+            j, wall = ollama_chat(m, system_prompt("native", target), user, maxt, m.get("think", True), seed=42 + k)
+            msg = j["message"]
+            trace = msg.get("thinking") or (msg.get("content", "") if len(msg.get("content", "")) > 200 else "")
+            tot["input_tokens"] += j.get("prompt_eval_count", 0)
+            tot["output_tokens"] += j.get("eval_count", 0)
+            for key, v in timing(j, wall).items():
+                tot[key] += v
+            if trace_lang(trace) == target:
+                break
+        rec.update({**tot, "reasoning_tokens": tot["output_tokens"], "answer_text": msg.get("content", "")[-300:],
+                    "trace_text": trace, "attempts": k + 1, "stop_reason": j.get("done_reason")})
+
+    elif method == "selftr":
+        no_think = "low" if isinstance(m.get("think"), str) else False
+        j1, w1 = ollama_chat(m, TRANSLATE_SYSTEM, user, 2000, no_think)
+        translated = j1["message"].get("content", "").strip() or user
+        j2, w2 = ollama_chat(m, system_prompt("free", "English"), translated, maxt, m.get("think", True))
+        msg = j2["message"]
+        t1, t2 = timing(j1, w1), timing(j2, w2)
+        rec.update({"input_tokens": j1.get("prompt_eval_count", 0) + j2.get("prompt_eval_count", 0),
+                    "output_tokens": j1.get("eval_count", 0) + j2.get("eval_count", 0),
+                    "reasoning_tokens": j2.get("eval_count", 0), "translation_tokens": j1.get("eval_count", 0),
+                    "answer_text": msg.get("content", "")[-300:],
+                    "trace_text": msg.get("thinking") or msg.get("content", ""), "attempts": 2,
+                    **{k: round(t1[k] + t2[k], 3) for k in t1}, "stop_reason": j2.get("done_reason")})
+
+    rec["trace_lang"] = trace_lang(rec.get("trace_text", ""))
+    rec["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    rec.pop("trace_text", None)  # Keep the file small; the language is stored.
+    return rec
+
+
+def sample(cfg, n_items, langs):
+    items = read_jsonl(ROOT / cfg["items_file"])
+    ids = set(balanced_subset(items, n_items, cfg["seed"]))
+    en = {it["item_id"]: it for it in items if it["lang_cond"] == "en"}
+    return [(it, en[it["item_id"]]) for it in items if it["item_id"] in ids and it["lang_cond"] in langs], en
+
+
+def validate(cfg, m):
+    """Check that raw prompts work for this model: 2 items, the 'prefix' method."""
+    pairs, _ = sample(cfg, 2, ["pl"])
+    ok, notes = True, []
+    for it, en_it in pairs:
+        try:
+            rec = run_one(cfg, m, "prefix", it, en_it)
+            import re
+            letter = re.findall(r"\b([ABCD])\b", rec["answer_text"])
+            if not letter or not rec["output_tokens"] or rec["output_tokens"] >= cfg["max_output_tokens"]:
+                ok = False
+            notes.append({"item": it["item_id"], "letter": letter[-1] if letter else None,
+                          "tokens": rec["output_tokens"], "trace_lang": rec["trace_lang"]})
+        except Exception as e:
+            ok, notes = False, notes + [repr(e)]
+    out = {"model": m["name"], "raw_ok": ok, "notes": notes}
+    (ROOT / cfg["results_dir"]).mkdir(exist_ok=True)
+    (ROOT / cfg["results_dir"] / f"methods_valid_{m['name']}.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(json.dumps(out, ensure_ascii=False))
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models", default="")
+    ap.add_argument("--items", type=int, default=20)
+    ap.add_argument("--langs", default=",".join(LANGS))
+    ap.add_argument("--methods", default=",".join(METHODS))
+    ap.add_argument("--validate", action="store_true")
+    args = ap.parse_args()
+    cfg = load_config()
+    names = args.models.split(",") if args.models else [m["name"] for m in cfg["models"] if m.get("enabled")]
+    models = [m for m in cfg["models"] if m["name"] in names]
+
+    if args.validate:
+        for m in models:
+            validate(cfg, m)
+        return
+
+    pairs, _ = sample(cfg, args.items, args.langs.split(","))
+    rdir = ROOT / cfg["results_dir"]
+    for m in models:
+        valid = rdir / f"methods_valid_{m['name']}.json"
+        raw_ok = valid.exists() and json.loads(valid.read_text(encoding="utf-8"))["raw_ok"]
+        methods = [x for x in args.methods.split(",") if raw_ok or x not in RAW_METHODS]
+        if not raw_ok:
+            print(f"{m['name']}: raw prompts not validated, run only {methods}")
+        path = rdir / f"methods_{m['name']}.jsonl"
+        repair_jsonl(path)
+        done = {r["key"] for r in read_jsonl(path)}
+        jobs = [(meth, it, en) for meth in methods for it, en in pairs
+                if f"{m['name']}|{meth}|{it['lang_cond']}|{it['item_id']}" not in done]
+        print(f"{m['name']}: {len(jobs)} calls to do ({len(done)} done).")
+        with ThreadPoolExecutor(m.get("workers", 2)) as pool:
+            futs = {pool.submit(run_one, cfg, m, *j): j for j in jobs}
+            n = 0
+            for fut in as_completed(futs):
+                n += 1
+                try:
+                    append_jsonl(path, fut.result())
+                except Exception as e:
+                    meth, it, _ = futs[fut]
+                    append_jsonl(rdir / "methods_errors.jsonl", {"model": m["name"], "method": meth,
+                                 "item": it["item_id"], "lang": it["lang_cond"], "error": repr(e)})
+                if n % 50 == 0:
+                    print(f"  {n}/{len(jobs)}")
+        print(f"{m['name']}: done.")
+
+
+if __name__ == "__main__":
+    main()
