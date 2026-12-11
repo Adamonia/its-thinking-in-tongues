@@ -63,10 +63,10 @@ def main():
     from common import system_prompt, user_prompt
     import hashlib
     names = {k: v["name"] for k, v in cfg["languages"].items()}
+    from common import prompt_hash
     for it in read_jsonl(ROOT / cfg["items_file"]):
         for cond in cfg["reasoning_conditions"]:
-            txt = system_prompt(cond, names[it["lang_cond"]]) + user_prompt(it)
-            cur[(it["lang_cond"], cond, it["item_id"])] = hashlib.sha1(txt.encode()).hexdigest()[:12]
+            cur[(it["lang_cond"], cond, it["item_id"])] = prompt_hash(cfg, it, cond)
     df["current"] = [cur.get((a, b, c)) == h for a, b, c, h in
                      zip(df["lang_cond"], df["condition"], df["item_id"], df["prompt_hash"])]
     print(f"Results from old item text (ignored): {int((~df['current']).sum())}")
@@ -101,8 +101,8 @@ def main():
     df["trace_in_answer"] = [not (isinstance(t, str) and t.strip()) and len(x) > 0 for t, x in zip(df["trace_text"], trace)]
     df["trace_lang"] = [detect(det, t) for t in trace]
     lang_name = df["lang_cond"].map({k: v["name"] for k, v in cfg["languages"].items()})
-    target = np.where(df["condition"] == "en", "English",
-                      np.where(df["condition"] == "native", lang_name, None))
+    target = np.where(df["condition"].isin(["en", "en_prefix"]), "English",
+                      np.where(df["condition"].isin(["native", "native_prefix"]), lang_name, None))
     df["trace_follows"] = np.where(pd.isna(target) | df["trace_lang"].isna(), np.nan,
                                    (df["trace_lang"] == target).astype(float))
 

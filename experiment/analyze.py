@@ -123,10 +123,11 @@ def t4_cost_per_correct(df, seed, metric="total_tokens"):
     rows = []
     for (model, cond), g in df.groupby(["model", "condition"]):
         en = g[g["lang_cond"] == "en"].set_index("item_id")
-        if en.empty:  # "native" has no English rows: compare with English under "en".
-            en = df[(df["model"] == model) & (df["condition"] == "en") & (df["lang_cond"] == "en")].set_index("item_id")
+        if en.empty:  # Native conditions have no English rows: compare with the English condition.
+            base = {"native": "en", "native_prefix": "en_prefix"}.get(cond, "en")
+            en = df[(df["model"] == model) & (df["condition"] == base) & (df["lang_cond"] == "en")].set_index("item_id")
         for lang, gl in g.groupby("lang_cond"):
-            if lang == "en" and cond != "native":
+            if lang == "en" and cond not in ("native", "native_prefix"):
                 continue
             x = gl.set_index("item_id")
             ids = x.index.intersection(en.index)
@@ -231,7 +232,7 @@ def t9_encoding_adjusted(df, cfg):
         for (cond, lang), gl in g.groupby(["condition", "lang_cond"]):
             if lang == "en":
                 continue
-            en = g[(g["condition"] == ("en" if cond == "native" else cond)) & (g["lang_cond"] == "en")].set_index("item_id")
+            en = g[(g["condition"] == {"native": "en", "native_prefix": "en_prefix"}.get(cond, cond)) & (g["lang_cond"] == "en")].set_index("item_id")
             x = gl.set_index("item_id")
             ids = x.index.intersection(en.index)
             raw = np.log1p(x.loc[ids, "reasoning_tokens"]) - np.log1p(en.loc[ids, "reasoning_tokens"])

@@ -23,7 +23,7 @@ import requests
 
 from common import ROOT, load_config, read_jsonl
 
-STAGES = [10, 50, "methods"]   # 200-item stage paused: decide after the method experiment (T11)
+STAGES = [10, 50, "methods", 200]
 BASE = ROOT.parent                    # languagesavingtokens folder
 POSTEDIT_DIR = BASE / "out"
 PY = sys.executable
@@ -188,7 +188,7 @@ def main():
                 sh([PY, "-u", "analyze_methods.py"])
             log("Method experiment is complete for all models.")
             continue
-        for m in models:
+        for m in sorted(models, key=lambda m: m["name"] == "phi4r"):  # Phi-4 is the slowest: last.
             ensure_ollama(url)
             ensure_items(cfg)  # Adds pl_pe as soon as your review is complete.
             log(f"Stage {n} items, model {m['name']}.")
@@ -199,7 +199,7 @@ def main():
             # Calls that failed are in errors.jsonl. The next start tries them again.
             results_snapshot()
         log(f"Stage {n} items is complete for all models.")
-    log("All planned stages are complete. The 200-item stage is paused until the method results are reviewed.")
+    log("All planned stages are complete.")
     log("Tables: results/tables/ (method comparison: T11_methods.csv)")
 
 

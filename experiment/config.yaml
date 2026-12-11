@@ -25,7 +25,10 @@ languages:
   vi:    {code: vi, name: Vietnamese, source: community_post_edit}
 
 # Reasoning-language conditions.
-reasoning_conditions: [free, en, native]
+reasoning_conditions: [free, en, native, en_prefix, native_prefix]   # All conditions with results (for scoring).
+# Conditions for new calls. en (instruction only) ran up to 50 items; from the 200-item stage the forced
+# conditions use a prefill (one sentence at the start of the thinking), as chosen in the method experiment.
+run_conditions: [free, native, en_prefix, native_prefix]
 
 # Models. Only enabled models run.
 # Main metric is tokens per correct answer (price-free). If you set ref_price_in/out

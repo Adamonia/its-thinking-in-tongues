@@ -50,8 +50,8 @@ def main():
                 continue
         for it in items:
             for cond in cfg["reasoning_conditions"]:
-                if it["lang_cond"] == "en" and cond == "native":
-                    continue
+                if (it["lang_cond"] == "en" and cond == "native") or cond.endswith("_prefix"):
+                    continue  # Forced conditions: run.py counts the raw prompt with the tokenizer.
                 n = count(tok, system_prompt(cond, names[it["lang_cond"]]), user_prompt(it))
                 rows.append({"model": name, "lang_cond": it["lang_cond"], "condition": cond,
                              "item_id": it["item_id"], "input_tokens": n})

@@ -13,7 +13,8 @@ import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from common import ROOT, append_jsonl, load_config, read_jsonl, repair_jsonl, system_prompt, user_prompt
+from common import (PREFIX_CONDITIONS, ROOT, append_jsonl, load_config, prefill, prompt_hash, read_jsonl,
+                    repair_jsonl, skip_cell, system_prompt, user_prompt)
 from providers import call
 
 
@@ -49,9 +50,8 @@ def make_jobs(cfg, items, model_names, n_items):
         for it in items:
             if it["item_id"] not in keep:
                 continue
-            for cond in cfg["reasoning_conditions"]:
-                # For English, "native" is the same as "en": skip it.
-                if it["lang_cond"] == "en" and cond == "native":
+            for cond in cfg.get("run_conditions", cfg["reasoning_conditions"]):
+                if skip_cell(it, cond):
                     continue
                 for rep in ([0, 1, 2] if it["item_id"] in reps else [0]):
                     jobs.append((m, it, cond, rep))
@@ -64,8 +64,24 @@ def job_key(m, it, cond, rep) -> str:
 
 def job_hash(cfg, it, cond) -> str:
     """Hash of the exact prompt. If you change an item's text, its old results no longer count."""
-    lang_name = cfg["languages"][it["lang_cond"]]["name"]
-    return hashlib.sha1((system_prompt(cond, lang_name) + user_prompt(it)).encode()).hexdigest()[:12]
+    return prompt_hash(cfg, it, cond)
+
+
+def call_prefix(cfg, m, system, user, pre):
+    """Forced condition: the model's own chat template + the start of the thinking (raw prompt)."""
+    from run_methods import ollama_raw, raw_prompt, split_end
+    prompt, n_in = raw_prompt(m, system, user, pre)
+    t0 = time.time()
+    j, wall = ollama_raw(m, prompt, cfg["max_output_tokens"])
+    text = j.get("response", "")
+    think, ended = split_end(text)
+    ev, pe = j.get("eval_duration", 0) / 1e9, j.get("prompt_eval_duration", 0) / 1e9
+    return {"input_tokens": n_in, "reasoning_tokens": j.get("eval_count"), "output_tokens": j.get("eval_count"),
+            "answer_text": text[len(think):] if ended else text[-300:], "trace_text": pre + think,
+            "stop_reason": j.get("done_reason"), "load_s": round(j.get("load_duration", 0) / 1e9, 3),
+            "prompt_eval_s": round(pe, 3), "eval_s": round(ev, 3), "total_s": round(j.get("total_duration", 0) / 1e9, 3),
+            "gpu_s": round(ev + pe, 3), "gen_tok_per_s": round(j.get("eval_count", 0) / max(ev, 1e-9), 2),
+            "latency_s": round(time.time() - t0, 3), "raw_prompt": True}
 
 
 def run_one(cfg, m, it, cond, rep):
@@ -75,7 +91,10 @@ def run_one(cfg, m, it, cond, rep):
     # About 20 min of retries: covers rate limits, an Ollama restart, or a short network loss.
     for attempt in range(12):
         try:
-            res = call(m, system, user, cfg["max_output_tokens"])
+            if cond in PREFIX_CONDITIONS:
+                res = call_prefix(cfg, m, system, user, prefill(cfg, it, cond))
+            else:
+                res = call(m, system, user, cfg["max_output_tokens"])
             break
         except Exception as e:
             if attempt == 11:
@@ -84,7 +103,7 @@ def run_one(cfg, m, it, cond, rep):
     res.update({
         "key": job_key(m, it, cond, rep), "model": m["name"], "model_id": m["model_id"],
         "lang_cond": it["lang_cond"], "condition": cond, "item_id": it["item_id"], "rep": rep,
-        "prompt_hash": hashlib.sha1((system + user).encode()).hexdigest()[:12],
+        "prompt_hash": prompt_hash(cfg, it, cond),
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "workers": m.get("workers", 4),  # Parallel calls: per-call times depend on it.
     })
@@ -119,6 +138,11 @@ def main():
     if args.dry_run or not todo:
         return
 
+    # Load the tokenizers for the raw prompts once, before the parallel workers start.
+    if any(j[2] in PREFIX_CONDITIONS for j in todo):
+        from run_methods import load_tokenizer
+        for m in {j[0]["name"]: j[0] for j in todo if j[2] in PREFIX_CONDITIONS}.values():
+            load_tokenizer(m["hf_tokenizer"], m.get("hf_tokenizer_subfolder"))
     # One thread pool per model, so a slow provider does not block the others.
     pools = {m["name"]: ThreadPoolExecutor(m.get("workers", 4)) for m in cfg["models"] if m["name"] in names}
     futures = {pools[j[0]["name"]].submit(run_one, cfg, *j): j for j in todo}

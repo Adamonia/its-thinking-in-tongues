@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from common import ROOT, append_jsonl, load_config, read_jsonl, repair_jsonl, system_prompt, user_prompt
+from common import PREFIX, ROOT, append_jsonl, load_config, read_jsonl, repair_jsonl, system_prompt, user_prompt
 from run import balanced_subset
 
 LANGS = ["pl", "ru", "hi", "ar", "ja", "sw"]
@@ -48,15 +48,6 @@ RAW_METHODS = {"prefix", "prefix_instr", "gloss", "tl_prefix", "oneshot", "reanc
 CHUNK, MAX_INTERVENTIONS = 256, 10
 END_MARKS = ["</think>", "<|end|>", "<|channel|>final", "assistantfinal"]
 
-# Prefix texts. ru, ja, sw: as in the prompt-hacking tables of Qi et al. (2025) and follow-up work.
-PREFIX = {
-    "pl": "Na prośbę użytkownika zacznę myśleć po polsku.",
-    "ru": "По запросу я начну думать на русском.",
-    "hi": "अनुरोध के अनुसार, मैं हिंदी में सोचना शुरू करूँगा।",
-    "ar": "بناءً على الطلب، سأبدأ التفكير باللغة العربية.",
-    "ja": "要求があれば、日本語で考え始めます。",
-    "sw": "Kwa ombi, nitaanza kufikiria kwa Kiswahili.",
-}
 # 4a: the system prompt in the input language.
 TL_SYSTEM = {
     "pl": "Odpowiedz na poniższe pytanie wielokrotnego wyboru. Całe swoje rozumowanie prowadź po polsku. Po zakończeniu rozumowania odpowiedz tylko literą poprawnej odpowiedzi: A, B, C lub D.",
@@ -120,10 +111,16 @@ def _load(key, hf_id, subfolder):
 def raw_prompt(m, system, user, prefill):
     """The model's own chat template + the start of the thinking, written by us."""
     tok = load_tokenizer(m["hf_tokenizer"], m.get("hf_tokenizer_subfolder"))
-    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-    kw = {"reasoning_effort": m["think"]} if isinstance(m.get("think"), str) else {"enable_thinking": True}
-    s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **kw)
     mid = m["model_id"]
+    if "phi4" in mid:
+        # The Phi-4-reasoning chat template always writes its own system prompt and drops ours.
+        # Ollama's chat API uses our system prompt, so the raw prompt is written the same way.
+        s = (f"<|im_start|>system<|im_sep|>{system}<|im_end|>"
+             f"<|im_start|>user<|im_sep|>{user}<|im_end|><|im_start|>assistant<|im_sep|>")
+    else:
+        msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        kw = {"reasoning_effort": m["think"]} if isinstance(m.get("think"), str) else {"enable_thinking": True}
+        s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **kw)
     if "gpt-oss" in mid:
         s += "<|channel|>analysis<|message|>" + prefill
     elif "phi4" in mid:
