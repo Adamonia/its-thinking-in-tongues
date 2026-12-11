@@ -16,6 +16,11 @@ Methods
 
   tl_prefix     As prefix_instr, but the whole system prompt is written in the input language (4a).
   oneshot       As prefix_instr + one worked example whose reasoning is in the input language (4b).
+  reanchor      As prefix_instr, but the trace is made in chunks of 256 tokens. If a chunk drifts away
+                from the input language, a short anchor sentence in that language is added and the
+                model continues (5, off-policy). Anchor tokens are counted as input tokens.
+  resample      As reanchor, but a drifted chunk is discarded and made again with a new seed (up to 2
+                times, 10 per item). Discarded tokens are counted in the cost (5, on-policy).
 
 Constrained decoding and activation steering are not possible through Ollama (no logit or activation
 access), so they are not in this experiment.
@@ -37,8 +42,10 @@ from common import ROOT, append_jsonl, load_config, read_jsonl, repair_jsonl, sy
 from run import balanced_subset
 
 LANGS = ["pl", "ru", "hi", "ar", "ja", "sw"]
-METHODS = ["prefix", "prefix_instr", "reject", "gloss", "selftr", "tl_prefix", "oneshot"]
-RAW_METHODS = {"prefix", "prefix_instr", "gloss", "tl_prefix", "oneshot"}
+METHODS = ["prefix", "prefix_instr", "reject", "gloss", "selftr", "tl_prefix", "oneshot", "reanchor", "resample"]
+RAW_METHODS = {"prefix", "prefix_instr", "gloss", "tl_prefix", "oneshot", "reanchor", "resample"}
+CHUNK, MAX_INTERVENTIONS = 256, 10
+END_MARKS = ["</think>", "<|end|>", "<|channel|>final", "assistantfinal"]
 
 # Prefix texts. ru, ja, sw: as in the prompt-hacking tables of Qi et al. (2025) and follow-up work.
 PREFIX = {
@@ -67,6 +74,16 @@ EXAMPLE = {
     "ja": ("次の数のうち、素数はどれですか。", "21 = 3 × 7 なので素数ではありません。27 = 3 × 9 なので、これも素数ではありません。29 は 1 と自分自身でしか割り切れないので素数です。33 = 3 × 11 です。正解は C です。"),
     "sw": ("Ni ipi kati ya namba hizi ni namba tasa?", "21 = 3 × 7, kwa hiyo si namba tasa. 27 = 3 × 9, pia si tasa. 29 inagawanyika kwa 1 na kwa yenyewe tu, kwa hiyo ni namba tasa. 33 = 3 × 11. Jibu sahihi ni C."),
 }
+# 5: anchor sentence added after a drifted chunk.
+ANCHOR = {
+    "pl": "Kontynuuję myślenie po polsku.",
+    "ru": "Продолжаю думать на русском.",
+    "hi": "मैं हिंदी में सोचना जारी रखूँगा।",
+    "ar": "سأواصل التفكير باللغة العربية.",
+    "ja": "引き続き日本語で考えます。",
+    "sw": "Nitaendelea kufikiria kwa Kiswahili.",
+}
+
 
 def oneshot_system(lang, target):
     q, r = EXAMPLE[lang]
@@ -160,6 +177,65 @@ def timing(j, wall):
             "gpu_s": round((j.get("eval_duration", 0) + j.get("prompt_eval_duration", 0)) / 1e9, 3)}
 
 
+def split_end(text):
+    """Return (thinking part, True if the end of thinking is in the text)."""
+    cut = min([text.find(mk) for mk in END_MARKS if mk in text], default=-1)
+    return (text, False) if cut < 0 else (text[:cut], True)
+
+
+def chunked(cfg, m, system, user, prefill, lang, target, mode):
+    """Method 5. The trace is made in chunks. After each chunk of thinking its language is checked.
+    reanchor: a drifted chunk is kept and an anchor sentence is added after it.
+    resample: a drifted chunk is discarded and made again with a new seed (up to 2 times)."""
+    prompt0, n_in = raw_prompt(m, system, user, prefill)
+    tok = load_tokenizer(m["hf_tokenizer"], m.get("hf_tokenizer_subfolder"))
+    maxt = cfg["max_output_tokens"]
+    text, gen = "", []
+    out_tok = disc_tok = anchor_tok = 0
+    chunks = interventions = checked = on_target = 0
+    tsum = {"latency_s": 0.0, "eval_s": 0.0, "prompt_eval_s": 0.0, "gpu_s": 0.0}
+    thinking, j = True, {}
+    while out_tok < maxt:
+        n = min(CHUNK if thinking else maxt, maxt - out_tok)
+        for r in range(3):
+            j, wall = ollama_raw(m, prompt0 + text, n, seed=42 + 7 * chunks + r)
+            for k, v in timing(j, wall).items():
+                tsum[k] += v
+            out_tok += j.get("eval_count", 0)
+            piece = j.get("response", "")
+            if not thinking or mode != "resample" or r == 2 or interventions >= MAX_INTERVENTIONS:
+                break
+            lp = trace_lang(split_end(text + piece)[0][len(text):])
+            if lp is None or lp == target:
+                break
+            disc_tok += j.get("eval_count", 0)
+            interventions += 1
+        chunks += 1
+        text += piece
+        gen.append(piece)
+        finished = j.get("done_reason") != "length"
+        if thinking:
+            think_all, ended = split_end(text)
+            lp = trace_lang(think_all[len(text) - len(piece):])
+            if lp:
+                checked += 1
+                on_target += lp == target
+            if ended:
+                thinking = False
+            elif mode == "reanchor" and lp and lp != target and interventions < MAX_INTERVENTIONS and not finished:
+                a = "\n" + ANCHOR[lang] + "\n"
+                text += a
+                anchor_tok += len(tok(a, add_special_tokens=False)["input_ids"])
+                interventions += 1
+        if finished:
+            break
+    return {"input_tokens": n_in + anchor_tok, "output_tokens": out_tok, "reasoning_tokens": out_tok,
+            "anchor_tokens": anchor_tok, "discarded_tokens": disc_tok, "answer_text": text[-300:],
+            "trace_text": "".join(gen), "attempts": chunks, "interventions": interventions,
+            "chunk_on_target": round(on_target / checked, 3) if checked else None,
+            **{k: round(v, 3) for k, v in tsum.items()}, "stop_reason": j.get("done_reason")}
+
+
 def run_one(cfg, m, method, it, en_it):
     names = {k: v["name"] for k, v in cfg["languages"].items()}
     lang = it["lang_cond"]
@@ -169,7 +245,10 @@ def run_one(cfg, m, method, it, en_it):
     rec = {"model": m["name"], "method": method, "lang_cond": lang, "item_id": it["item_id"],
            "key": f"{m['name']}|{method}|{lang}|{it['item_id']}", "target_lang": target}
 
-    if method in RAW_METHODS:
+    if method in ("reanchor", "resample"):
+        rec.update(chunked(cfg, m, system_prompt("native", target), user, PREFIX[lang], lang, target, method))
+
+    elif method in RAW_METHODS:
         if method == "prefix":
             system, prefill = system_prompt("free", target), PREFIX[lang]
         elif method == "prefix_instr":
