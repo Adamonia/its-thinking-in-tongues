@@ -85,7 +85,9 @@ def main():
                     "accuracy": a_m, "accuracy_free": a_b, "p_accuracy": p_a,
                     "tokens_per_correct_vs_free": t, "tpc_ci_low": tl, "tpc_ci_high": th, "p_tpc": p_t,
                     "latency_per_correct_vs_free": l, "lpc_ci_low": ll, "lpc_ci_high": lh, "p_lpc": p_l,
-                    "mean_attempts": float(x["attempts"].mean())})
+                    "mean_attempts": float(x["attempts"].mean()),
+                    "mean_interventions": float(x["interventions"].mean()) if "interventions" in x else None,
+                    "chunk_on_target": float(x["chunk_on_target"].mean()) if "chunk_on_target" in x else None})
     t = pd.DataFrame(out)
     for col in ["p_compliance", "p_accuracy", "p_tpc", "p_lpc"]:
         t[col + "_holm"] = multipletests(t[col].fillna(1), method="holm")[1]
