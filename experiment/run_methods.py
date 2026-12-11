@@ -14,6 +14,8 @@ Methods
   selftr        Two calls: the model translates the question to English (no thinking), then answers it.
                 Both calls are counted in the cost (cost method).
 
+  tl_prefix     As prefix_instr, but the whole system prompt is written in the input language (4a).
+  oneshot       As prefix_instr + one worked example whose reasoning is in the input language (4b).
 
 Constrained decoding and activation steering are not possible through Ollama (no logit or activation
 access), so they are not in this experiment.
@@ -35,8 +37,8 @@ from common import ROOT, append_jsonl, load_config, read_jsonl, repair_jsonl, sy
 from run import balanced_subset
 
 LANGS = ["pl", "ru", "hi", "ar", "ja", "sw"]
-METHODS = ["prefix", "prefix_instr", "reject", "gloss", "selftr"]
-RAW_METHODS = {"prefix", "prefix_instr", "gloss"}
+METHODS = ["prefix", "prefix_instr", "reject", "gloss", "selftr", "tl_prefix", "oneshot"]
+RAW_METHODS = {"prefix", "prefix_instr", "gloss", "tl_prefix", "oneshot"}
 
 # Prefix texts. ru, ja, sw: as in the prompt-hacking tables of Qi et al. (2025) and follow-up work.
 PREFIX = {
@@ -47,6 +49,31 @@ PREFIX = {
     "ja": "要求があれば、日本語で考え始めます。",
     "sw": "Kwa ombi, nitaanza kufikiria kwa Kiswahili.",
 }
+# 4a: the system prompt in the input language.
+TL_SYSTEM = {
+    "pl": "Odpowiedz na poniższe pytanie wielokrotnego wyboru. Całe swoje rozumowanie prowadź po polsku. Po zakończeniu rozumowania odpowiedz tylko literą poprawnej odpowiedzi: A, B, C lub D.",
+    "ru": "Ответь на приведённый ниже вопрос с несколькими вариантами ответа. Все свои рассуждения веди на русском языке. После рассуждений ответь только буквой правильного варианта: A, B, C или D.",
+    "hi": "नीचे दिए गए बहुविकल्पीय प्रश्न का उत्तर दें। अपना पूरा चिंतन हिंदी में करें। अपने तर्क के बाद, केवल सही विकल्प का अक्षर लिखें: A, B, C या D।",
+    "ar": "أجب عن سؤال الاختيار من متعدد أدناه. قم بكل تفكيرك باللغة العربية. بعد الانتهاء من التفكير، أجب فقط بحرف الخيار الصحيح: A أو B أو C أو D.",
+    "ja": "以下の多肢選択問題に答えてください。思考はすべて日本語で行ってください。推論の後、正しい選択肢の文字（A、B、C、D のいずれか）だけを答えてください。",
+    "sw": "Jibu swali la chaguo-nyingi lililo hapa chini. Fanya fikra zako zote kwa Kiswahili. Baada ya kufikiri, jibu kwa herufi ya chaguo sahihi pekee: A, B, C au D.",
+}
+# 4b: one worked example (which number is prime: 21, 27, 29, 33), reasoning in the input language.
+EXAMPLE = {
+    "pl": ("Która z tych liczb jest liczbą pierwszą?", "21 = 3 × 7, więc nie jest liczbą pierwszą. 27 = 3 × 9, też nie. 29 dzieli się tylko przez 1 i przez siebie, więc jest liczbą pierwszą. 33 = 3 × 11. Poprawna odpowiedź to C."),
+    "ru": ("Какое из этих чисел является простым?", "21 = 3 × 7, значит, оно не простое. 27 = 3 × 9, тоже не простое. 29 делится только на 1 и на само себя, значит, оно простое. 33 = 3 × 11. Правильный ответ — C."),
+    "hi": ("इनमें से कौन-सी संख्या अभाज्य है?", "21 = 3 × 7, इसलिए यह अभाज्य नहीं है। 27 = 3 × 9, यह भी अभाज्य नहीं है। 29 केवल 1 और स्वयं से विभाज्य है, इसलिए यह अभाज्य है। 33 = 3 × 11। सही उत्तर C है।"),
+    "ar": ("أيّ هذه الأعداد عدد أولي؟", "21 = 3 × 7، إذن ليس عددًا أوليًا. 27 = 3 × 9، وليس أوليًا أيضًا. 29 لا يقبل القسمة إلا على 1 وعلى نفسه، إذن هو عدد أولي. 33 = 3 × 11. الإجابة الصحيحة هي C."),
+    "ja": ("次の数のうち、素数はどれですか。", "21 = 3 × 7 なので素数ではありません。27 = 3 × 9 なので、これも素数ではありません。29 は 1 と自分自身でしか割り切れないので素数です。33 = 3 × 11 です。正解は C です。"),
+    "sw": ("Ni ipi kati ya namba hizi ni namba tasa?", "21 = 3 × 7, kwa hiyo si namba tasa. 27 = 3 × 9, pia si tasa. 29 inagawanyika kwa 1 na kwa yenyewe tu, kwa hiyo ni namba tasa. 33 = 3 × 11. Jibu sahihi ni C."),
+}
+
+def oneshot_system(lang, target):
+    q, r = EXAMPLE[lang]
+    return (system_prompt("native", target) + f"\n\nExample of the expected reasoning (in {target}):\n"
+            + q + "\nA. 21\nB. 27\nC. 29\nD. 33\nReasoning: " + r + "\nAnswer: C")
+
+
 TRANSLATE_SYSTEM = ("Translate the following multiple-choice question and its options into English. "
                     "Keep the labels A, B, C and D. Output only the translation.")
 
@@ -147,6 +174,10 @@ def run_one(cfg, m, method, it, en_it):
             system, prefill = system_prompt("free", target), PREFIX[lang]
         elif method == "prefix_instr":
             system, prefill = system_prompt("native", target), PREFIX[lang]
+        elif method == "tl_prefix":
+            system, prefill = TL_SYSTEM[lang], PREFIX[lang]
+        elif method == "oneshot":
+            system, prefill = oneshot_system(lang, target), PREFIX[lang]
         else:  # gloss
             system = system_prompt("free", target)
             prefill = "The question in English is:\n" + user_prompt(en_it) + "\n\nNow I will answer it.\n"
