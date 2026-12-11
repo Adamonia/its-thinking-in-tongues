@@ -30,7 +30,7 @@ re-anchoring and resampling during the reasoning) on a smaller sample.
 | `experiment/count_input_tokens.py` | 2. Exact input tokens with each model's tokenizer (table T0). |
 | `experiment/run.py` | 3. Calls the models. Results go to `results/<model>.jsonl`. The run can stop and resume. |
 | `experiment/score.py` | 4. Correctness, cost and reasoning-trace language. |
-| `experiment/analyze.py` | 5. Tables T1–T10 with p-values. |
+| `experiment/analyze.py` | 5. Tables T1–T10 with p-values and Holm correction. |
 | `experiment/run_methods.py` | 6. The method experiment (`results/methods_<model>.jsonl`). |
 | `experiment/analyze_methods.py` | 7. Table T11: compliance, accuracy and cost of each method. |
 | `experiment/orchestrate.py` | Runs all steps in order, and continues after a stop or a power cut. |
