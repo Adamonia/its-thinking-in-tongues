@@ -69,10 +69,18 @@ def job_hash(cfg, it, cond) -> str:
 
 def call_prefix(cfg, m, system, user, pre):
     """Forced condition: the model's own chat template + the start of the thinking (raw prompt)."""
+    from providers import LoopGuard, ollama_stream
     from run_methods import ollama_raw, raw_prompt, split_end
     prompt, n_in = raw_prompt(m, system, user, pre)
     t0 = time.time()
-    j, wall = ollama_raw(m, prompt, cfg["max_output_tokens"])
+    guard = LoopGuard(cfg)
+    guard.feed(pre) if guard.on else None  # The trace starts with the prefill, as in the validation.
+    if guard.on:
+        body = {"model": m["model_id"], "prompt": prompt, "raw": True,
+                "options": {"temperature": 0.6, "seed": 42, "num_predict": cfg["max_output_tokens"], "num_ctx": 20480}}
+        j, wall = ollama_stream(m, "generate", body, guard)
+    else:
+        j, wall = ollama_raw(m, prompt, cfg["max_output_tokens"])
     text = j.get("response", "")
     think, ended = split_end(text)
     ev, pe = j.get("eval_duration", 0) / 1e9, j.get("prompt_eval_duration", 0) / 1e9
@@ -81,7 +89,14 @@ def call_prefix(cfg, m, system, user, pre):
             "stop_reason": j.get("done_reason"), "load_s": round(j.get("load_duration", 0) / 1e9, 3),
             "prompt_eval_s": round(pe, 3), "eval_s": round(ev, 3), "total_s": round(j.get("total_duration", 0) / 1e9, 3),
             "gpu_s": round(ev + pe, 3), "gen_tok_per_s": round(j.get("eval_count", 0) / max(ev, 1e-9), 2),
-            "latency_s": round(time.time() - t0, 3), "raw_prompt": True}
+            "latency_s": round(time.time() - t0, 3), "raw_prompt": True,
+            "loop_guard": guard.on, "loop_guard_at_char": j.get("loop_guard_at_char"),
+            "timing_from_client": bool(j.get("timing_from_client"))}
+
+
+def in_check_sample(key: str, share: float) -> bool:
+    """Fixed random sample of the calls (by a hash of the key), the same on every run."""
+    return int(hashlib.sha1(key.encode()).hexdigest(), 16) % 1000 < share * 1000
 
 
 def run_one(cfg, m, it, cond, rep):
@@ -94,7 +109,16 @@ def run_one(cfg, m, it, cond, rep):
             if cond in PREFIX_CONDITIONS:
                 res = call_prefix(cfg, m, system, user, prefill(cfg, it, cond))
             else:
-                res = call(m, system, user, cfg["max_output_tokens"])
+                res = call(m, system, user, cfg["max_output_tokens"], cfg)
+            # Check of the loop guard: a fixed 10% of the stopped calls is run again in full, without
+            # the guard, to measure how often a stopped call would have recovered.
+            key = job_key(m, it, cond, rep)
+            if res.get("stop_reason") == "loop" and in_check_sample(key, cfg["loop_guard"].get("check_share", 0.1)):
+                full_cfg = dict(cfg, loop_guard=dict(cfg["loop_guard"], enabled=False))
+                full = (call_prefix(full_cfg, m, system, user, prefill(cfg, it, cond)) if cond in PREFIX_CONDITIONS
+                        else call(m, system, user, cfg["max_output_tokens"], full_cfg))
+                res["full_run"] = {k: full.get(k) for k in ["output_tokens", "stop_reason", "answer_text",
+                                                             "latency_s", "gpu_s"]}
             break
         except Exception as e:
             if attempt == 11:

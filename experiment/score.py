@@ -92,6 +92,34 @@ def main():
     df["total_tokens"] = df["input_tokens"] + df["output_tokens"]
     df["cost_usd"] = (df["input_tokens"] * df["price_in"] + df["output_tokens"] * df["price_out"]) / 1e6
     df["truncated"] = df["stop_reason"].astype(str).str.contains("max_tokens|MAX_TOKENS|incomplete|length")
+    df["loop_stopped"] = df["stop_reason"].astype(str).eq("loop")
+
+    # Loop guard, one rule for all stages. Calls made without the guard (stages 10 and 50, methods) are
+    # checked afterwards on the stored text, with the same rule: where it fires, the output tokens are cut
+    # at the same share of the text. A stopped call counts as no answer. The values before this step are
+    # kept in *_noguard columns for the sensitivity analysis.
+    from providers import LoopGuard
+    df["output_tokens_noguard"], df["correct_noguard"] = df["output_tokens"], df["correct"]
+    df["loop_applied_after"] = False
+    if (cfg.get("loop_guard") or {}).get("enabled"):
+        gcfg = {"loop_guard": dict(cfg["loop_guard"], enabled=True)}
+        guarded = df["loop_guard"].fillna(False).astype(bool) if "loop_guard" in df else pd.Series(False, index=df.index)
+        for i in df.index[~guarded]:
+            text = (df.at[i, "trace_text"] if isinstance(df.at[i, "trace_text"], str) else "") + \
+                   (df.at[i, "answer_text"] if isinstance(df.at[i, "answer_text"], str) else "")
+            g = LoopGuard(gcfg)
+            if g.feed(text) and text:
+                share = g.fired_at / len(text)
+                df.at[i, "output_tokens"] = round(df.at[i, "output_tokens"] * share)
+                df.at[i, "reasoning_tokens"] = df.at[i, "output_tokens"]
+                df.at[i, "loop_applied_after"] = True
+        df["loop_stopped"] = df["loop_stopped"] | df["loop_applied_after"]
+        df.loc[df["loop_stopped"], "correct"] = 0
+        df["answer_tokens"] = df["output_tokens"] - df["reasoning_tokens"]
+        df["total_tokens"] = df["input_tokens"] + df["output_tokens"]
+        df["cost_usd"] = (df["input_tokens"] * df["price_in"] + df["output_tokens"] * df["price_out"]) / 1e6
+        print(f"Loop guard: {int(df['loop_stopped'].sum())} calls stopped "
+              f"({int(df['loop_applied_after'].sum())} of them applied after the fact).")
 
     names = sorted({v["name"] for v in cfg["languages"].values()})
     det = make_detector(names)

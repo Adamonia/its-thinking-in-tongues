@@ -28,6 +28,10 @@ languages:
 reasoning_conditions: [free, en, native, en_prefix, native_prefix]   # All conditions with results (for scoring).
 # Conditions for new calls. en (instruction only) ran up to 50 items; from the 200-item stage the forced
 # conditions use a prefill (one sentence at the start of the thinking), as chosen in the method experiment.
+# Loop guard (from the 200-question stage on; applied to earlier stages afterwards in score.py).
+# Stops a call when the last 3,000 generated characters compress below 10% at 12 checks in a row (every
+# 500 characters). check_share: share of stopped calls that is run again in full, to measure recovery.
+loop_guard: {enabled: true, window: 3000, step: 500, ratio: 0.10, persist: 12, check_share: 0.10}
 run_conditions: [free, native, en_prefix, native_prefix]
 
 # Models. Only enabled models run.
