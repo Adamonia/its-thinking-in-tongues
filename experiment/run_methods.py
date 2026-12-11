@@ -33,6 +33,7 @@ Results: results/methods_<model>.jsonl. Can stop and resume like run.py.
 import argparse
 import json
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -95,11 +96,17 @@ TRANSLATE_SYSTEM = ("Translate the following multiple-choice question and its op
                     "Keep the labels A, B, C and D. Output only the translation.")
 
 _tok_cache = {}
+_tok_lock = threading.Lock()  # Parallel workers must not import or load a tokenizer at the same time.
 
 
 def load_tokenizer(hf_id, subfolder=None):
     """Load a tokenizer with its chat template. No remote code is run."""
     key = (hf_id, subfolder)
+    with _tok_lock:
+        return _load(key, hf_id, subfolder)
+
+
+def _load(key, hf_id, subfolder):
     if key not in _tok_cache:
         from transformers import AutoTokenizer, PreTrainedTokenizerFast
         kw = {"subfolder": subfolder} if subfolder else {}
