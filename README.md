@@ -1,0 +1,45 @@
+# The reasoning-token tax
+
+Code for a study on how the input language changes the cost of a correct answer in open reasoning models.
+The cost of each answer is split into three parts: input tokens, reasoning tokens and answer tokens.
+
+## Design
+
+| Factor | Levels |
+|---|---|
+| Items | Global-MMLU, half culturally sensitive (CS) and half culturally agnostic (CA). The same items are used in every language. Subsets of 10, 50 and 200 items are nested. |
+| Input language | 16 conditions: en, pl (machine translation), pl_pe (post-edited Polish), ru, es, hi, zh, ar, sw, yo, id, te, tr, ja, ko, vi |
+| Reasoning condition | free, forced English, forced input language (for English input: free and forced English only) |
+| Models | Open models served locally by Ollama: Qwen4-35B-A3B, Nemotron 3 Nano 30B-A3B, Phi-4-reasoning 14B, gpt-oss 20B |
+| Repeats | 10% of the items are run 3 times, to measure run-to-run variance |
+
+The main metric is tokens per correct answer. GPU seconds and wall-clock latency per correct answer are also reported.
+All differences are tested (paired Wilcoxon, mixed models, GEE, McNemar, paired bootstrap) with Holm correction.
+
+A second experiment tests methods that force the reasoning into the input language
+(thinking prefill, instruction in the input language, a worked example, rejection sampling,
+re-anchoring and resampling during the reasoning) on a smaller sample.
+
+## Files
+
+| File | Step |
+|---|---|
+| `bielik_postedit.py` | 0. Polish post-editing proposals from Bielik 11B for a sample of items. A person reviews them in `out/review.csv`. |
+| `experiment/config.yaml` | Models, languages and reference prices. |
+| `experiment/prepare_items.py` | 1. Builds `data/items.jsonl` from Global-MMLU and the reviewed Polish edits. |
+| `experiment/count_input_tokens.py` | 2. Exact input tokens with each model's tokenizer (table T0). |
+| `experiment/run.py` | 3. Calls the models. Results go to `results/<model>.jsonl`. The run can stop and resume. |
+| `experiment/score.py` | 4. Correctness, cost and reasoning-trace language. |
+| `experiment/analyze.py` | 5. Tables T1–T10 with p-values. |
+| `experiment/run_methods.py` | 6. The method experiment (`results/methods_<model>.jsonl`). |
+| `experiment/analyze_methods.py` | 7. Table T11: compliance, accuracy and cost of each method. |
+| `experiment/orchestrate.py` | Runs all steps in order, and continues after a stop or a power cut. |
+
+## How to run (Windows)
+
+1. Install Python 3.11+ and Ollama.
+2. Double-click `run_bielik.bat` for the Polish post-editing, then review `out/review.csv`.
+3. Double-click `run_all.bat`. It installs the packages, downloads the models and runs the stages.
+
+All writes are appended with `fsync`, and each call has a key and a prompt hash.
+After a stop, the same command continues from the last finished call.
