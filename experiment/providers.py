@@ -159,6 +159,10 @@ def ollama_stream(m: dict, endpoint: str, body: dict, guard: "LoopGuard") -> dic
                 continue
             j = json.loads(line)
             if j.get("error"):
+                # Ollama's own repetition limit stops a looping call. It is recorded as a loop, like the guard.
+                if "repeat limit" in str(j["error"]):
+                    guard.fired_at = guard.fired_at or len(guard.text)
+                    break
                 raise RuntimeError(j["error"])
             if j.get("done"):
                 final = j
