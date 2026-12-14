@@ -7,8 +7,8 @@ import statsmodels.formula.api as smf
 from common import ROOT, load_config, read_jsonl
 from providers import LoopGuard
 
-# Language properties. Resource class = Joshi et al. (2020) taxonomy, 0 (lowest) to 5 (highest).
-# CHECK every class against the paper's appendix before publication.
+# Language properties. Resource class = Joshi et al. (2020) taxonomy, 0 (lowest) to 5 (highest),
+# checked 14 Dec 2026 against https://microsoft.github.io/linguisticdiversity/assets/lang2tax.txt (zh = mandarin).
 LANG = {  # lang: (latin_script, resource_class, family)
     "ar": (0, 5, "Afro-Asiatic"), "es": (1, 5, "Indo-European"), "hi": (0, 4, "Indo-European"),
     "id": (1, 3, "Austronesian"), "ja": (0, 5, "Japonic"), "ko": (0, 4, "Koreanic"),
@@ -31,15 +31,15 @@ def load(M, cond="free"):
             continue
         a = r.get("answer_text") or ""
         x = L.findall(a[-300:]); pred = x[-1] if x else None
-        out = r.get("output_tokens") or 0
+        out = r.get("output_tokens") or 0; gpu = r.get("gpu_s") or 0.0
         loop = r.get("stop_reason") == "loop"
-        if not r.get("loop_guard"):  # same after-the-fact guard as score.py
+        if not r.get("loop_guard"):  # same after-the-fact guard as score.py; GPU time cut at the same share
             g = LoopGuard(gcfg); t = (r.get("trace_text") or "") + a
             if t and g.feed(t):
-                out = round(out * g.fired_at / len(t)); loop = True
+                f = g.fired_at / len(t); out = round(out * f); gpu *= f; loop = True
         key = (r["lang_cond"], r["condition"], r["item_id"])
         inp = tok[key] if key in tok.index else (r.get("input_tokens") or 0)
-        rows.append(dict(model=M, lang=r["lang_cond"], item=r["item_id"], inp=inp, out=out,
+        rows.append(dict(model=M, lang=r["lang_cond"], item=r["item_id"], inp=inp, out=out, gpu=gpu,
                          correct=int(pred == items.get((r["item_id"], r["lang_cond"])) and not loop)))
     return pd.DataFrame(rows).drop_duplicates(["lang", "item"], keep="last")
 
@@ -59,6 +59,8 @@ for M in MODELS:
             fertility=g.inp.sum() / e.inp.sum(),                    # input premium = tokenizer fertility vs English
             reasoning_ratio=g.out.sum() / e.out.sum(),
             cost_ratio=tpc(g) / tpc(e), acc=g.correct.mean(), acc_en=e.correct.mean(),
+            fair_discount=1 - tpc(e) / tpc(g),  # per-token price cut that equalizes cost per correct answer with English
+            gpu_ratio=(g.gpu.sum() / max(g.correct.sum(), 1)) / (e.gpu.sum() / max(e.correct.sum(), 1)),
             latin=LANG[l][0], resource=LANG[l][1], family=LANG[l][2]))
         for it, row in g.iterrows():
             item_rows.append(dict(model=M, lang=l, item=it, latin=LANG[l][0], resource=LANG[l][1],
@@ -89,6 +91,22 @@ for y in ("log_cost_ratio", "log_reasoning_ratio", "acc_loss"):
 it = pd.DataFrame(item_rows)
 fit(f"item level mixed: log_out ~ log_fert + latin + resource{fe} + (1|item)",
     lambda d: smf.mixedlm(f"log_out ~ log_fert + latin + resource{fe}", d, groups=d["item"]).fit(), it)
+# Robustness: without Yoruba (extreme point), and leave one language out.
+for y in ("log_cost_ratio", "log_reasoning_ratio"):
+    tn = t[t.lang != "yo"]
+    fit(f"robustness, no Yoruba: {y}", lambda d, **k: smf.ols(f"{y} ~ log_fertility + latin + resource{fe}", d).fit(**k),
+        tn, cov_type="cluster", cov_kwds={"groups": pd.factorize(tn.lang)[0]})
+    co = []
+    for l in t.lang.unique():
+        tl = t[t.lang != l]
+        r_ = smf.ols(f"{y} ~ log_fertility + latin + resource{fe}", tl).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(tl.lang)[0]})
+        co.append((l, r_.params["log_fertility"], r_.pvalues["log_fertility"]))
+    c = pd.DataFrame(co, columns=["left_out", "coef", "p"])
+    rep.append(f"\n=== leave one language out, {y}: log_fertility coef {c.coef.min():.2f} to {c.coef.max():.2f}, "
+               f"largest p {c.p.max():.3g} (when {c.loc[c.p.idxmax(), 'left_out']} is left out)")
+print("\n== Fair price and GPU-time tax per correct answer (free reasoning; loops and truncation included)")
+print(t.pivot(index="lang", columns="model", values="fair_discount").round(2).to_string())
+print(t.pivot(index="lang", columns="model", values="gpu_ratio").round(2).to_string())
 rep.append("\nNote: 15 languages x up to 4 models; read effects with the cluster-robust p-values. "
            "Resource classes must be checked against Joshi et al. (2020).")
 txt = "\n".join(rep); print(txt)
