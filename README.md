@@ -33,6 +33,9 @@ re-anchoring and resampling during the reasoning) on a smaller sample.
 | `experiment/analyze.py` | 5. Tables T1–T10 with p-values and Holm correction. |
 | `experiment/run_methods.py` | 6. The method experiment (`results/methods_<model>.jsonl`). |
 | `experiment/analyze_methods.py` | 7. Table T11: compliance, accuracy and cost of each method. |
+| `experiment/analyze_repr.py` | 8. Table T12: which properties of the input (tokenizer fertility, script, resource level) predict the cost; fair price and GPU-time tax per language. |
+| `experiment/analyze_mech.py` | 9. Table T13: what the extra reasoning contains (translation of the question, words copied from it, doubt markers). |
+| `experiment/peek.py`, `peek_cs.py` | Interim views of one model's results while the run continues. |
 | `experiment/orchestrate.py` | Runs all steps in order, and continues after a stop or a power cut. |
 
 ## How to run (Windows)
@@ -40,6 +43,7 @@ re-anchoring and resampling during the reasoning) on a smaller sample.
 1. Install Python 3.11+ and Ollama.
 2. Double-click `run_bielik.bat` for the Polish post-editing, then review `out/review.csv`.
 3. Double-click `run_all.bat`. It installs the packages, downloads the models and runs the stages.
+4. When all stages are complete, double-click `run_final.bat`. It fills failed calls and writes all tables (about 1 hour).
 
 All writes are appended with `fsync`, and each call has a key and a prompt hash.
 After a stop, the same command continues from the last finished call.
