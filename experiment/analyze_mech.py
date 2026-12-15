@@ -4,6 +4,7 @@ Per trace: words, doubt markers ("wait", "let me re-read", ...), translation men
 and the share of trace words copied from the non-English question. Non-English vs English on the same item."""
 import re, sys
 import numpy as np, pandas as pd
+import statsmodels.api as sm
 from lingua import Language, LanguageDetectorBuilder
 from common import ROOT, load_config, read_jsonl, PREFIX
 
@@ -14,6 +15,7 @@ LG = {"en": "ENGLISH", "pl": "POLISH", "pl_pe": "POLISH", "ru": "RUSSIAN", "es":
       "zh": "CHINESE", "ar": "ARABIC", "sw": "SWAHILI", "yo": "YORUBA", "id": "INDONESIAN", "te": "TELUGU",
       "tr": "TURKISH", "ja": "JAPANESE", "ko": "KOREAN", "vi": "VIETNAMESE"}
 det = LanguageDetectorBuilder.from_languages(*{getattr(Language, v) for v in LG.values()}).build()
+STRICT = re.compile(r"\b(wait|re-?read|re-?check|double[- ]check)\b", re.I)  # narrow lexicon for robustness
 DOUBT = re.compile(r"\b(wait|hmm+|actually|hold on|on second thought|re-?read|re-?check|double[- ]check|"
                    r"let me (?:check|verify|reconsider|think again|look again)|i misread|not sure)\b", re.I)
 TRANS = re.compile(r"translat|in english|which means|the question (?:asks|is asking|says|is)\b|"
@@ -46,7 +48,7 @@ for M in MODELS:
         dl = det.detect_language_of(mid)
         a = r.get("answer_text") or ""; x = LETTER.findall(a[-300:])
         rows.append(dict(model=M, cond=r["condition"], lang=l, item=iid, words=n, out=r.get("output_tokens") or 0,
-            doubt=len(DOUBT.findall(tr)), trans=int(bool(TRANS.search(tr[: max(len(tr) // 4, 400)]))),
+            doubt=len(DOUBT.findall(tr)), strict=len(STRICT.findall(tr)), trans=int(bool(TRANS.search(tr[: max(len(tr) // 4, 400)]))),
             frag=(sum(w in own for w in ws) / max(len(ws), 1)) if own else 0.0,
             eng=int(dl is not None and dl.name == "ENGLISH"), gpu=r.get("gpu_s") or 0.0,
             correct=int(bool(x) and x[-1] == it["answer"])))
@@ -80,28 +82,24 @@ for (M, c), g in d.groupby(["model", "cond"]):
         # doubt markers per 1000 words: does the trace re-check more, or just get longer?
         xr = x.doubt.sum() / x.words.sum() * 1000; br = b.doubt.sum() / b.words.sum() * 1000
         row.update(doubt_rate_x=xr, doubt_rate_en=br)
+        # Rate test: Poisson GEE, doubt count ~ non-English, offset log(words), clustered by item (paired design).
+        for col in ("doubt", "strict"):
+            pp = pd.concat([x.assign(nonen=1), b.reset_index().assign(nonen=0)])
+            try:
+                gm = sm.GEE(pp[col], sm.add_constant(pp[["nonen"]]), groups=pd.factorize(pp["item"])[0],
+                            family=sm.families.Poisson(), offset=np.log(pp.words)).fit()
+                ci = np.exp(gm.conf_int().loc["nonen"]).values
+                row.update({col + "_rr": np.exp(gm.params["nonen"]), col + "_rr_lo": ci[0], col + "_rr_hi": ci[1], col + "_rr_p": gm.pvalues["nonen"]})
+            except Exception:
+                row.update({col + "_rr": np.nan})
         res.append(row)
 t = pd.DataFrame(res); t.round(4).to_csv(out / "T13_mech_paired.csv", index=False)
 pd.set_option("display.width", 250)
-cols = ["model", "cond", "lang", "n", "eng_share", "words", "words_p", "doubt", "doubt_p", "doubt_rate_x", "doubt_rate_en", "trans", "trans_p", "frag", "frag_p"]
+cols = ["model", "cond", "lang", "n", "eng_share", "words", "words_p", "doubt", "doubt_rate_x", "doubt_rate_en", "doubt_rr", "doubt_rr_p", "strict_rr", "strict_rr_p", "trans", "trans_p", "frag", "frag_p"]
 print("\n== Mechanism: non-English input vs English input, same item, English-reasoning traces only")
+print("doubt_rr / strict_rr = rate ratio per word (Poisson GEE, offset log words; strict = wait/re-read/re-check/double-check only)")
 print("words/doubt = ratio of sums (x vs en); trans = difference in share of traces that mention translation in the opening quarter; frag = difference in share of trace words copied from the non-English question")
 print(t[t.lang == "ALL"][cols].round(3).to_string(index=False))
 print("\n-- per language, en_prefix")
 print(t[(t.lang != "ALL") & (t.cond == "en_prefix")][cols].round(3).to_string(index=False))
 
-
-# Fair price and latency tax (free reasoning).
-f = d[d.cond == "free"]; fr = []
-for M, g in f.groupby("model"):
-    e = g[g.lang == "en"]; tpc_e = e.out.sum() / max(e.correct.sum(), 1); gpc_e = e.gpu.sum() / max(e.correct.sum(), 1)
-    for l, x in g[g.lang != "en"].groupby("lang"):
-        x = x[x["item"].isin(e["item"])]
-        tr = (x.out.sum() / max(x.correct.sum(), 1)) / tpc_e
-        fr.append(dict(model=M, lang=l, out_tokens_per_correct_ratio=tr, fair_discount=1 - 1 / tr,
-                       gpu_s_per_correct_ratio=(x.gpu.sum() / max(x.correct.sum(), 1)) / gpc_e))
-fp = pd.DataFrame(fr); fp.round(3).to_csv(out / "T13_fair_price_latency.csv", index=False)
-print("\n== Fair price (discount per output token that equalizes cost per correct answer) and GPU-time tax, free reasoning")
-print("(output tokens only; traces stopped by loop or length excluded, so the values are lower bounds)")
-print(fp.pivot(index="lang", columns="model", values="fair_discount").round(2).to_string())
-print(fp.pivot(index="lang", columns="model", values="gpu_s_per_correct_ratio").round(2).to_string())
