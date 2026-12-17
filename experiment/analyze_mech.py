@@ -58,9 +58,10 @@ for M in MODELS:
 d = pd.DataFrame(rows).drop_duplicates(["model", "cond", "lang", "item"], keep="last")
 out = ROOT / cfg["results_dir"] / "tables"; out.mkdir(exist_ok=True)
 d.to_csv(out / "T13_mech_traces.csv", index=False)
-rng = np.random.default_rng(42)
+import zlib
+rng = np.random.default_rng(42)  # reset per cell below, so results do not depend on row order
 
-def paired(a, b, col, mode="ratio"):
+def paired(a, b, col, mode="ratio", rng=None):
     """a, b: aligned frames (non-English, English) on the same items. Ratio of sums or difference of means; item bootstrap."""
     x, y = a[col].values.astype(float), b[col].values.astype(float); n = len(x)
     f = (lambda i: x[i].sum() / max(y[i].sum(), 1e-9)) if mode == "ratio" else (lambda i: x[i].mean() - y[i].mean())
@@ -78,9 +79,10 @@ for (M, c), g in d.groupby(["model", "cond"]):
         if len(x) < 30:
             continue
         b = en.loc[x["item"]]
+        rng = np.random.default_rng(zlib.crc32(f"{M}|{c}|{l}".encode()))
         row = dict(model=M, cond=c, lang=l, n=len(x), eng_share=g[g.lang != "en"].eng.mean() if l == "ALL" else g[g.lang == l].eng.mean())
         for col, mode in (("words", "ratio"), ("doubt", "ratio"), ("trans", "diff"), ("frag", "diff")):
-            e, lo, hi, p = paired(x, b, col, mode); row.update({col: e, col + "_lo": lo, col + "_hi": hi, col + "_p": p})
+            e, lo, hi, p = paired(x, b, col, mode, rng); row.update({col: e, col + "_lo": lo, col + "_hi": hi, col + "_p": p})
         # doubt markers per 1000 words: does the trace re-check more, or just get longer?
         xr = x.doubt.sum() / x.words.sum() * 1000; br = b.doubt.sum() / b.words.sum() * 1000
         row.update(doubt_rate_x=xr, doubt_rate_en=br)
