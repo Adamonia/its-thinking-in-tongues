@@ -34,6 +34,8 @@ for M in MODELS:
         if r.get("rep", 0) != 0 or r["condition"] not in CONDS or r.get("stop_reason") in ("loop", "length"):
             continue
         tr = r.get("trace_text") or ""
+        if not tr:  # Phi-4-reasoning in the chat API returns its reasoning in the answer, without think tags
+            tr = r.get("answer_text") or ""
         for p in PREFIX.values():  # the prefill itself says "in English": remove it before matching
             tr = tr.replace(p, "")
         if len(tr) < 50:
