@@ -50,10 +50,11 @@ def make_jobs(cfg, items, model_names, n_items):
         for it in items:
             if it["item_id"] not in keep:
                 continue
-            for cond in cfg.get("run_conditions", cfg["reasoning_conditions"]):
+            # A model can run fewer conditions than the main study (run_conditions in its own entry).
+            for cond in m.get("run_conditions", cfg.get("run_conditions", cfg["reasoning_conditions"])):
                 if skip_cell(it, cond):
                     continue
-                for rep in ([0, 1, 2] if it["item_id"] in reps else [0]):
+                for rep in ([0, 1, 2] if it["item_id"] in reps and m.get("repeats", True) else [0]):
                     jobs.append((m, it, cond, rep))
     return jobs
 

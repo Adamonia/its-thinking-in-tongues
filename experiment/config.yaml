@@ -94,6 +94,19 @@ models:
     workers: 4
     ref_price_in: null
     ref_price_out: null
+  - name: gptoss120
+    provider: ollama
+    enabled: false                # Scale check: same family as gpt-oss 20b. About 65 GB: about 22 GB on the GPU,
+                                  # the rest from RAM (64 GB RAM: about 20 GB stays free). Run with run_120b.bat.
+    model_id: gpt-oss:120b
+    hf_tokenizer: openai/gpt-oss-120b
+    think: medium
+    url: http://localhost:11434
+    workers: 1                    # One call at a time: less memory for the context.
+    run_conditions: [free, en_prefix]
+    repeats: false
+    ref_price_in: null
+    ref_price_out: null
   - name: gemini
     provider: google              # Free tier from Google AI Studio. Daily limits apply.
     enabled: false                # Set true after you set GEMINI_API_KEY.
