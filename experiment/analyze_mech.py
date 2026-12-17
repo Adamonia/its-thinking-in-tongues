@@ -9,7 +9,7 @@ from lingua import Language, LanguageDetectorBuilder
 from common import ROOT, load_config, read_jsonl, PREFIX
 
 cfg = load_config()
-MODELS = sys.argv[1:] or list(cfg["models"])
+MODELS = sys.argv[1:] or [m["name"] for m in cfg["models"] if m.get("enabled", True)]
 CONDS = ["free", "en_prefix"]
 LG = {"en": "ENGLISH", "pl": "POLISH", "pl_pe": "POLISH", "ru": "RUSSIAN", "es": "SPANISH", "hi": "HINDI",
       "zh": "CHINESE", "ar": "ARABIC", "sw": "SWAHILI", "yo": "YORUBA", "id": "INDONESIAN", "te": "TELUGU",

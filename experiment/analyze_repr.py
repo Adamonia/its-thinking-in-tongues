@@ -17,7 +17,7 @@ LANG = {  # lang: (latin_script, resource_class, family)
     "vi": (1, 4, "Austroasiatic"), "yo": (1, 2, "Niger-Congo"), "zh": (0, 5, "Sino-Tibetan"),
 }
 cfg = load_config()
-MODELS = sys.argv[1:] or list(cfg["models"])
+MODELS = sys.argv[1:] or [m["name"] for m in cfg["models"] if m.get("enabled", True)]
 items = {(i["item_id"], i["lang_cond"]): i["answer"] for i in read_jsonl(ROOT / cfg["items_file"])}
 tok_all = pd.read_csv(ROOT / "data/input_tokens.csv")
 L = re.compile(r"\b([ABCD])\b")
